@@ -4,6 +4,23 @@ on:
   schedule:
     - cron: "0 */8 * * *"
   workflow_dispatch:
+    inputs:
+      accelerator:
+        description: "Kaggle accelerator for this run"
+        type: choice
+        default: "gpu-t4"
+        options:
+          - gpu-t4
+          - cpu
+      force:
+        description: "Push even if a previous run is still queued/running"
+        type: boolean
+        default: false
+
+# Never let two workflow runs push at the same time.
+concurrency:
+  group: kaggle-minedb
+  cancel-in-progress: false
 
 jobs:
   trigger-kaggle-notebook:
@@ -20,11 +37,13 @@ jobs:
       - name: Install Kaggle CLI
         run: pip install --upgrade kaggle six
 
-      - name: Configure Kaggle credentials & trigger kernel (fire-and-forget)
+      - name: Configure Kaggle credentials, check previous run, trigger kernel
         env:
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME || 'sarangathenuwara' }}
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          ACCELERATOR: ${{ github.event.inputs.accelerator || 'gpu-t4' }}
+          FORCE_PUSH: ${{ github.event.inputs.force || 'false' }}
         run: |
           set -euo pipefail
           if [ -z "${KAGGLE_USERNAME:-}" ]; then
@@ -66,12 +85,32 @@ jobs:
             exit 1
           fi
 
+          KERNEL_SLUG="${KAGGLE_USERNAME}/minedb-unified-pipeline"
+
+          # ---- Pre-flight: do NOT stack a new run on top of one that is still queued/running ----
+          # Every push creates a new notebook version. When the GPU queue is slow, a push every 8 h piles up
+          # queued versions (you saw #20 queued 14 h, #21 queued 3 h). Skip instead.
+          STATUS_OUT="$(kaggle kernels status "$KERNEL_SLUG" 2>&1 || true)"
+          echo "Previous run status: ${STATUS_OUT}"
+          if echo "$STATUS_OUT" | grep -qiE 'queued|running'; then
+            if [ "${FORCE_PUSH}" != "true" ]; then
+              echo "::warning::Previous Kaggle run is still queued/running - skipping this push (no stacking)."
+              echo "::warning::If it has been queued for hours, cancel that version in the Kaggle UI, then re-run this workflow."
+              exit 0
+            fi
+            echo "::warning::force=true: pushing even though a run is queued/running."
+          fi
+
           WORK_DIR="/tmp/kaggle_kernel_push"
           rm -rf "$WORK_DIR"
           mkdir -p "$WORK_DIR"
           cp "$NOTEBOOK_SRC" "$WORK_DIR/minedb-unified-pipeline-14b.ipynb"
 
-          KERNEL_SLUG="${KAGGLE_USERNAME}/minedb-unified-pipeline"
+          if [ "${ACCELERATOR}" = "cpu" ]; then
+            ENABLE_GPU="false"      # CPU sessions use a separate pool: no GPU queue (the notebook falls back to CPU scoring)
+          else
+            ENABLE_GPU="true"
+          fi
 
           cat > "$WORK_DIR/kernel-metadata.json" <<EOF
           {
@@ -81,7 +120,7 @@ jobs:
             "language": "python",
             "kernel_type": "notebook",
             "is_private": true,
-            "enable_gpu": true,
+            "enable_gpu": ${ENABLE_GPU},
             "enable_internet": true,
             "dataset_sources": [
               "${KAGGLE_USERNAME}/minedb-cache-3b-v1",
@@ -92,6 +131,12 @@ jobs:
           }
           EOF
 
-          # 'kaggle kernels push' uploads & queues execution on Kaggle; exit immediately
-          kaggle kernels push -p "$WORK_DIR"
-          echo "Triggered Kaggle run for ${KERNEL_SLUG} (run_id=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}). Exiting workflow immediately."
+          # -t 10800: kill the run after 3 h so a hung session cannot hold the GPU for 12 h.
+          # --accelerator NvidiaTeslaT4: without it, enable_gpu gives Kaggle's default GPU (P100 / Pascal), which the
+          # CUDA-13 PyTorch build in your wheel cache cannot run.
+          if [ "${ENABLE_GPU}" = "true" ]; then
+            kaggle kernels push -p "$WORK_DIR" -t 10800 --accelerator NvidiaTeslaT4
+          else
+            kaggle kernels push -p "$WORK_DIR" -t 10800
+          fi
+          echo "Triggered Kaggle run for ${KERNEL_SLUG} (accelerator=${ACCELERATOR}, run_id=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}). Exiting immediately."
